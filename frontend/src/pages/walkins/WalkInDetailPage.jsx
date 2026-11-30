@@ -10,6 +10,7 @@ import { apiErrorMessage } from '../../utils/apiErrors'
 import { FOLLOW_UP_SUCCESS_MESSAGE, resolveReturnTo } from '../../utils/returnNavigation'
 import {
   REENROLLMENT_ACTIONS,
+  conversionFailureMessage,
   reEnrollmentChoiceFromError,
   reEnrollmentPayload,
 } from '../../utils/reEnrollment'
@@ -550,15 +551,19 @@ export default function WalkInDetailPage() {
         })
         return
       }
+      const responseMessage = conversionFailureMessage(error)
       if (error.response?.data?.code === 're_enrollment_update_unavailable') {
         setReEnrollmentChoice((current) => current ? {
           ...current,
           reversedEnrollments: error.response.data.reversed_enrollments || current.reversedEnrollments,
-          error: error.response.data.detail || 'The selected enrollment cannot be safely reused.',
+          error: responseMessage,
         } : current)
         return
       }
-      setMessage(error.response?.data?.detail || 'Failed to convert walk-in to enrollment.')
+      if (reEnrollmentAction) {
+        setReEnrollmentChoice((current) => current ? { ...current, error: responseMessage } : current)
+      }
+      setMessage(responseMessage)
     }
   }
 

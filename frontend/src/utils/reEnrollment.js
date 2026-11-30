@@ -1,6 +1,14 @@
+import { apiErrorMessage } from './apiErrors.js'
+
 export const REENROLLMENT_ACTIONS = {
   UPDATE_EXISTING: 'update_existing',
   CREATE_NEW: 'create_new',
+}
+
+export function conversionFailureMessage(error) {
+  const message = apiErrorMessage(error, 'Failed to convert walk-in to enrollment.')
+  const status = error?.response?.status
+  return status ? `HTTP ${status}: ${message}` : message
 }
 
 export function reEnrollmentChoiceFromError(error) {

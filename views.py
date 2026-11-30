@@ -468,8 +468,12 @@ def reversed_walkin_enrollments(walkin, for_update=False):
         walkin_id=walkin.id,
         is_deleted=False,
         status=Enrollment.Status.REVERSED_TO_WALKIN,
-    ).select_related('course', 'reversed_by').order_by('-reversed_at', '-id')
-    return queryset.select_for_update() if for_update else queryset
+    ).order_by('-reversed_at', '-id')
+    # reversed_by is nullable. PostgreSQL cannot lock its OUTER JOIN with
+    # FOR UPDATE, so load related display data separately after locking rows.
+    if for_update:
+        return queryset.select_for_update()
+    return queryset.select_related('course', 'reversed_by')
 
 
 def valid_walkin_enrollment(walkin):

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   REENROLLMENT_ACTIONS,
+  conversionFailureMessage,
   reEnrollmentChoiceFromError,
   reEnrollmentPayload,
 } from './reEnrollment.js'
@@ -36,4 +37,13 @@ test('adds the explicit selected action to a conversion request', () => {
       reversed_enrollment_id: 41,
     },
   )
+})
+
+test('shows the HTTP status and backend validation response', () => {
+  assert.equal(conversionFailureMessage({
+    response: { status: 400, data: { course: ['Select a valid course.'] } },
+  }), 'HTTP 400: course: Select a valid course.')
+  assert.equal(conversionFailureMessage({
+    response: { status: 500, data: '<!doctype html><title>Server Error (500)</title>' },
+  }), 'HTTP 500: The server returned an error. Please try again later.')
 })

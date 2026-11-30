@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 from crm.models import AdminReceipt, Branch, BranchTarget, CandidateStatusHistory, CounselorChangeRequest, Course, CourseChangeHistory, CourseChangeRequest, Enrollment, EnrollmentCounselorChangeHistory, EnrollmentReenrollmentHistory, EnrollmentRulesResetHistory, FollowUp, Lead, LeadTransferHistory, Notification, Payment, PaymentInstallment, PaymentProof, PaymentReasonMessage, PaymentReasonRequest, RulesRegulationsDocument, RulesSigningRequest, UserMonthlyRating, WalkIn, WalkInAssignmentChangeRequest, WhatsAppMessage, get_default_installment_schedule
-from views import apply_enrollment_discount
+from views import apply_enrollment_discount, reversed_walkin_enrollments
 
 
 User = get_user_model()
@@ -2391,6 +2391,14 @@ class PublicWalkInFormTests(APITestCase):
         self.assertEqual(enrollment.status, Enrollment.Status.ACTIVE)
         self.assertTrue(enrollment.student_number)
         self.assertTrue(enrollment.student_number.startswith('STU'))
+
+    def test_reversed_enrollment_lock_query_avoids_nullable_outer_joins(self):
+        walkin, enrollment, _ = self._create_reversed_enrollment('3010')
+        queryset = reversed_walkin_enrollments(walkin, for_update=True)
+        self.assertNotIn(' JOIN ', str(queryset.query).upper())
+        from django.db import transaction
+        with transaction.atomic():
+            self.assertEqual([row.id for row in queryset], [enrollment.id])
 
     def test_reversed_enrollment_can_create_new_record_and_preserve_old_financial_history(self):
         walkin, previous, reversal_reason = self._create_reversed_enrollment('3002')
