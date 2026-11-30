@@ -8,6 +8,11 @@ import AdminDeleteButton from '../../components/common/AdminDeleteButton'
 import ModalCloseButton from '../../components/common/ModalCloseButton'
 import { apiErrorMessage } from '../../utils/apiErrors'
 import { FOLLOW_UP_SUCCESS_MESSAGE, resolveReturnTo } from '../../utils/returnNavigation'
+import {
+  REENROLLMENT_ACTIONS,
+  reEnrollmentChoiceFromError,
+  reEnrollmentPayload,
+} from '../../utils/reEnrollment'
 
 const DIRECT_WALK_IN_BY = 'Direct'
 const FRIENDS_REFERENCE_WALK_IN_BY = 'Friends Reference'
@@ -40,6 +45,15 @@ function formatDateTime(value) {
     year: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
+  })
+}
+
+function formatDate(value) {
+  if (!value) return 'Not provided'
+  return new Date(`${String(value).slice(0, 10)}T00:00:00`).toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
   })
 }
 
@@ -230,6 +244,75 @@ function ConfirmChangesModal({ changes, saving, onCancel, onConfirm }) {
   )
 }
 
+function ReEnrollmentChoiceModal({ choice, onSelect, onUpdateExisting, onCreateNew, onCancel }) {
+  const selected = choice.reversedEnrollments.find((row) => String(row.id) === String(choice.selectedEnrollmentId))
+  return (
+    <div onClick={onCancel} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 px-4">
+      <div onClick={(event) => event.stopPropagation()} className="relative max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-[24px] bg-white p-6 shadow-2xl">
+        <ModalCloseButton onClick={onCancel} label="Close re-enrollment options" />
+        <h3 className="pr-10 text-lg font-black tracking-tight text-slate-950">Previous enrollment found. How would you like to proceed?</h3>
+        <p className="mt-3 text-sm leading-6 text-slate-600">
+          Select the reversed enrollment to keep as history or reactivate. An active enrollment is never duplicated.
+        </p>
+        <div className="mt-5 space-y-3">
+          {choice.reversedEnrollments.map((enrollment) => {
+            const isSelected = String(enrollment.id) === String(choice.selectedEnrollmentId)
+            return (
+              <label key={enrollment.id} className={`block cursor-pointer rounded-2xl border p-4 transition ${isSelected ? 'border-slate-950 bg-slate-50' : 'border-slate-200 hover:border-slate-400'}`}>
+                <div className="flex items-start gap-3">
+                  <input
+                    type="radio"
+                    name="reversed-enrollment"
+                    checked={isSelected}
+                    onChange={() => onSelect(String(enrollment.id))}
+                    className="mt-1 h-4 w-4 accent-slate-950"
+                  />
+                  <div className="min-w-0 flex-1 text-sm text-slate-700">
+                    <p className="font-black text-slate-950">Enrollment #{enrollment.id}{enrollment.student_number ? ` • ${enrollment.student_number}` : ''}</p>
+                    <p className="mt-1"><span className="font-semibold">Course:</span> {enrollment.course_name || 'Not provided'}</p>
+                    <p><span className="font-semibold">Enrollment date:</span> {formatDate(enrollment.enrollment_date)}</p>
+                    <p><span className="font-semibold">Reversal status:</span> {enrollment.status_display || enrollment.status}</p>
+                    {enrollment.reversed_at && <p><span className="font-semibold">Reversed on:</span> {formatDateTime(enrollment.reversed_at)}</p>}
+                    {enrollment.reversal_reason && <p className="mt-2 text-xs leading-5 text-slate-500">Reason: {enrollment.reversal_reason}</p>}
+                    {!enrollment.can_update_existing && enrollment.update_blockers?.length > 0 && (
+                      <p className="mt-2 text-xs font-medium leading-5 text-amber-700">
+                        Update Existing is unavailable: {enrollment.update_blockers.join(' ')}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </label>
+            )
+          })}
+        </div>
+        {choice.error && <p className="mt-4 text-sm font-medium text-rose-700">{choice.error}</p>}
+        <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+          <button type="button" onClick={onCancel} className="inline-flex min-w-[100px] justify-center rounded-2xl border border-slate-200 px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={!selected}
+            onClick={onCreateNew}
+            className="inline-flex min-w-[165px] justify-center rounded-2xl border border-slate-950 px-5 py-3 text-sm font-semibold text-slate-950 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Create New Enrollment
+          </button>
+          <button
+            type="button"
+            disabled={!selected || !selected.can_update_existing}
+            onClick={onUpdateExisting}
+            className="inline-flex min-w-[195px] justify-center rounded-2xl bg-slate-950 px-5 py-3 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Update Existing Enrollment
+          </button>
+        </div>
+        <p className="mt-3 text-right text-xs font-medium text-slate-500">Recommended: update an eligible reversed enrollment to preserve one continuous record.</p>
+      </div>
+    </div>
+  )
+}
+
 function FormField({ label, children }) {
   return (
     <label className="block">
@@ -267,6 +350,7 @@ export default function WalkInDetailPage() {
     reason: '',
   })
   const [pendingCourseChangePayload, setPendingCourseChangePayload] = useState(null)
+  const [reEnrollmentChoice, setReEnrollmentChoice] = useState(null)
   const [form, setForm] = useState({
     branch: '',
     name: '',
@@ -289,6 +373,7 @@ export default function WalkInDetailPage() {
     discount: '',
     spot_conversion_discount_applied: false,
     buddy_offer_applied: false,
+    custom_payable_fee: '',
     start_date: '',
     assigned_to: '',
     counseling_by: '',
@@ -317,7 +402,13 @@ export default function WalkInDetailPage() {
   const spotDiscountAmount = spotDiscountApplied ? SPOT_CONVERSION_DISCOUNT : 0
   const buddyOfferApplied = form.buddy_offer_applied
   const buddyOfferAmount = buddyOfferApplied ? BUDDY_OFFER_DISCOUNT : 0
-  const netPayableFees = Math.max(finalFees - spotDiscountAmount - buddyOfferAmount, 0)
+  const calculatedNetPayableFees = Math.max(finalFees - spotDiscountAmount - buddyOfferAmount, 0)
+  const customPayableFee = String(form.custom_payable_fee ?? '').trim() === ''
+    ? null
+    : Number(form.custom_payable_fee)
+  const netPayableFees = Number.isFinite(customPayableFee)
+    ? Math.max(customPayableFee, 0)
+    : calculatedNetPayableFees
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 30000)
@@ -370,6 +461,7 @@ export default function WalkInDetailPage() {
         remarks: data.remarks || '',
         enrollment_date: todayInputValue(),
         actual_fees: matchedCourse?.actual_fees ?? matchedCourse?.final_fees ?? '',
+        custom_payable_fee: '',
       }))
       setBranchCorrection({ branch: data.branch || '', reason: '' })
     }).catch((error) => setLoadError(apiErrorMessage(error, 'Failed to load walk-in details.')))
@@ -417,11 +509,15 @@ export default function WalkInDetailPage() {
 
   const courseNameFor = (courseId) => courses.find((course) => String(course.id) === String(courseId))?.name || 'selected course'
 
-  const submitEnrollment = async (payload) => {
+  const submitEnrollment = async (payload, reEnrollmentAction = '', reversedEnrollmentId = '') => {
     setPendingCourseChangePayload(null)
     try {
-      const { data } = await api.post(`/walkins/${id}/convert-to-enrollment/`, payload)
-      setMessage('Walk-in converted to enrollment successfully.')
+      const requestPayload = reEnrollmentAction
+        ? reEnrollmentPayload(payload, reEnrollmentAction, reversedEnrollmentId)
+        : payload
+      const { data } = await api.post(`/walkins/${id}/convert-to-enrollment/`, requestPayload)
+      setReEnrollmentChoice(null)
+      setMessage(reEnrollmentAction ? 'Candidate re-enrolled successfully.' : 'Walk-in converted to enrollment successfully.')
       const systemFollowUp = {
         id: `joined-${Date.now()}`,
         record_type: 'walkin',
@@ -445,6 +541,23 @@ export default function WalkInDetailPage() {
         follow_ups: [systemFollowUp, ...(current.follow_ups || [])],
       }))
     } catch (error) {
+      const choice = reEnrollmentChoiceFromError(error)
+      if (choice) {
+        setReEnrollmentChoice({
+          ...choice,
+          payload,
+          error: '',
+        })
+        return
+      }
+      if (error.response?.data?.code === 're_enrollment_update_unavailable') {
+        setReEnrollmentChoice((current) => current ? {
+          ...current,
+          reversedEnrollments: error.response.data.reversed_enrollments || current.reversedEnrollments,
+          error: error.response.data.detail || 'The selected enrollment cannot be safely reused.',
+        } : current)
+        return
+      }
       setMessage(error.response?.data?.detail || 'Failed to convert walk-in to enrollment.')
     }
   }
@@ -485,6 +598,7 @@ export default function WalkInDetailPage() {
       discount: form.discount || null,
       spot_conversion_discount_applied: spotDiscountApplied,
       buddy_offer_applied: buddyOfferApplied,
+      custom_payable_fee: String(form.custom_payable_fee ?? '').trim() || null,
       start_date: form.start_date || null,
     }
     if (walkin.course && String(walkin.course) !== String(payload.course)) {
@@ -1175,6 +1289,7 @@ export default function WalkInDetailPage() {
                 <p className="font-black">Final Fees: Rs {formatMoney(finalFees)}</p>
                 <p className="font-semibold">Fees Reduction: Rs {formatMoney(spotDiscountAmount)}</p>
                 <p className="font-semibold">Buddy Offer: Rs {formatMoney(buddyOfferAmount)}</p>
+                {customPayableFee !== null && <p className="font-semibold">Special Payable Amount: Rs {formatMoney(customPayableFee)}</p>}
                 <p className="text-xl font-black tracking-tight">Net Payable Fees: Rs {formatMoney(netPayableFees)}</p>
               </div>
               <p className="hidden">
@@ -1216,6 +1331,21 @@ export default function WalkInDetailPage() {
               </label>
             </div>
             <div>
+              <FormField label="Special Payable Amount (optional)">
+                <input
+                  type="number"
+                  min="0"
+                  max={calculatedNetPayableFees}
+                  step="0.01"
+                  value={form.custom_payable_fee ?? ''}
+                  onChange={(event) => setForm((current) => ({ ...current, custom_payable_fee: event.target.value }))}
+                  placeholder={`Calculated payable: Rs ${formatMoney(calculatedNetPayableFees)}`}
+                  className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3"
+                />
+              </FormField>
+              <p className="mt-2 text-xs leading-5 text-slate-500">Use this only for an approved special offer. It cannot exceed the calculated payable fee.</p>
+            </div>
+            <div>
               <FormField label="Course Start Date">
                 <input
                   type="date"
@@ -1237,6 +1367,27 @@ export default function WalkInDetailPage() {
           )}
         </form>
       </section>
+      {reEnrollmentChoice && (
+        <ReEnrollmentChoiceModal
+          choice={reEnrollmentChoice}
+          onSelect={(selectedEnrollmentId) => setReEnrollmentChoice((current) => ({
+            ...current,
+            selectedEnrollmentId,
+            error: '',
+          }))}
+          onUpdateExisting={() => submitEnrollment(
+            reEnrollmentChoice.payload,
+            REENROLLMENT_ACTIONS.UPDATE_EXISTING,
+            reEnrollmentChoice.selectedEnrollmentId,
+          )}
+          onCreateNew={() => submitEnrollment(
+            reEnrollmentChoice.payload,
+            REENROLLMENT_ACTIONS.CREATE_NEW,
+            reEnrollmentChoice.selectedEnrollmentId,
+          )}
+          onCancel={() => setReEnrollmentChoice(null)}
+        />
+      )}
       {changeRequestModal && (
         <div onClick={() => setChangeRequestModal(null)} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 px-4">
           <div onClick={(event) => event.stopPropagation()} className="relative w-full max-w-lg rounded-[24px] bg-white p-6 shadow-2xl">

@@ -87,7 +87,7 @@ from crm.models import (
     TeamNotice, TeamNoticeReply,
     PhoneNumberChangeHistory,
     PaymentInstallment, PaymentProof, PaymentReasonRequest, PaymentReasonMessage, AdminReceipt, FollowUp, Enrollment, CourseChangeHistory,
-    EnrollmentCounselorChangeHistory, EnrollmentRulesResetHistory,
+    EnrollmentCounselorChangeHistory, EnrollmentReenrollmentHistory, EnrollmentRulesResetHistory,
     CounselorChangeRequest, CourseChangeRequest, LeadTransferHistory, WalkInAssignmentChangeRequest,
     CandidateStatusHistory,
     get_default_installment_schedule, get_enrollment_installment_schedule, get_saved_enrollment_installment_schedule,
@@ -284,15 +284,13 @@ def linked_candidate_records(candidate):
         elif candidate.walkin_id and candidate.walkin.lead_id:
             records.append(candidate.walkin.lead)
     elif isinstance(candidate, WalkIn):
-        if hasattr(candidate, 'enrollment') and candidate.enrollment:
-            records.append(candidate.enrollment)
+        records.extend(list(candidate.enrollments.all()))
         if candidate.lead_id:
             records.append(candidate.lead)
     elif isinstance(candidate, Lead):
         if hasattr(candidate, 'walkin') and candidate.walkin:
             records.append(candidate.walkin)
-            if hasattr(candidate.walkin, 'enrollment') and candidate.walkin.enrollment:
-                records.append(candidate.walkin.enrollment)
+            records.extend(list(candidate.walkin.enrollments.all()))
         records.extend(list(candidate.enrollments.all()))
     unique = {}
     for record in records:
@@ -450,31 +448,223 @@ def missing_model_columns(model, field_names):
         return list(field_names)
 
 
-def valid_walkin_enrollment(walkin):
-    """Return the enrollment that currently keeps a walk-in converted.
+def active_walkin_enrollments(walkin, for_update=False):
+    """Return every live enrollment attached to a walk-in.
 
-    A reversed enrollment deliberately retains its one-to-one ``walkin`` link
-    for audit history.  It must not be treated as an active conversion,
-    otherwise a later conversion request can overwrite the restored walk-in
-    state.
+    Conversion metadata is a useful pointer for the UI, but it is not the
+    source of truth.  This query deliberately covers every linked enrollment
+    and ignores retained reversal history.
     """
-    try:
-        enrollment = getattr(walkin, 'enrollment', None)
-    except Enrollment.DoesNotExist:
-        enrollment = None
-    if (
-        enrollment
-        and enrollment.status != Enrollment.Status.REVERSED_TO_WALKIN
-        and not enrollment.is_deleted
-    ):
-        return enrollment
+    queryset = Enrollment.objects.filter(
+        walkin_id=walkin.id,
+        is_deleted=False,
+    ).exclude(status=Enrollment.Status.REVERSED_TO_WALKIN).order_by('-updated_at', '-id')
+    return queryset.select_for_update() if for_update else queryset
+
+
+def reversed_walkin_enrollments(walkin, for_update=False):
+    """Return historical reversal records that are eligible for selection."""
+    queryset = Enrollment.objects.filter(
+        walkin_id=walkin.id,
+        is_deleted=False,
+        status=Enrollment.Status.REVERSED_TO_WALKIN,
+    ).select_related('course', 'reversed_by').order_by('-reversed_at', '-id')
+    return queryset.select_for_update() if for_update else queryset
+
+
+def valid_walkin_enrollment(walkin):
+    """Return the active enrollment that currently keeps a walk-in converted.
+
+    A reversed enrollment retains its walk-in relationship for audit history,
+    but it is never an active duplicate.  The database relationship is queried
+    directly rather than trusting ``converted_record_id`` alone.
+    """
+    active_enrollments = active_walkin_enrollments(walkin)
     if walkin.converted_to_type == 'enrollment' and walkin.converted_record_id:
-        return Enrollment.objects.filter(
-            pk=walkin.converted_record_id,
-            walkin=walkin,
-            is_deleted=False,
-        ).exclude(status=Enrollment.Status.REVERSED_TO_WALKIN).first()
-    return None
+        marked_enrollment = active_enrollments.filter(pk=walkin.converted_record_id).first()
+        if marked_enrollment:
+            return marked_enrollment
+    return active_enrollments.first()
+
+
+def re_enrollment_update_blockers(enrollment):
+    """Return explicit reasons why a reversed record cannot safely be reused."""
+    blockers = []
+    if enrollment.is_deleted:
+        blockers.append('This historical enrollment has been deleted.')
+    if enrollment.status != Enrollment.Status.REVERSED_TO_WALKIN:
+        blockers.append('This enrollment is no longer reversed to a walk-in.')
+    if enrollment.student_number:
+        blockers.append('This enrollment already has a student number.')
+    if enrollment.status in Enrollment.FINAL_STATUSES:
+        blockers.append('This enrollment has already reached a final student status.')
+
+    payment = Payment.objects.filter(enrollment=enrollment).first()
+    installment_count = PaymentInstallment.objects.filter(enrollment=enrollment).count()
+    if installment_count:
+        blockers.append('Collected payment installments or receipts are attached to this enrollment.')
+    if payment:
+        blockers.append('A payment record is attached to this enrollment.')
+
+    signing = RulesSigningRequest.objects.filter(enrollment=enrollment).first()
+    has_signed_rules = bool(
+        signing and (
+            signing.status == RulesSigningRequest.Status.SUBMITTED
+            or signing.signed_pdf
+            or signing.signed_pdf_file
+            or signing.selfie_image
+            or signing.selfie_image_file
+            or signing.signature_image
+            or signing.signature_image_file
+        )
+    )
+    if has_signed_rules:
+        blockers.append('A signed Rules & Regulations record is attached to this enrollment.')
+    if RulesRegulationsDocument.objects.filter(enrollment=enrollment).exists():
+        blockers.append('An archived Rules & Regulations document is attached to this enrollment.')
+    return blockers
+
+
+def re_enrollment_choice_payload(enrollment):
+    blockers = re_enrollment_update_blockers(enrollment)
+    return {
+        'id': enrollment.id,
+        'enrollment_id': enrollment.id,
+        'student_number': enrollment.student_number,
+        'course': enrollment.course_id,
+        'course_name': enrollment.course.name if enrollment.course_id else '',
+        'enrollment_date': enrollment.enrollment_date,
+        'status': enrollment.status,
+        'status_display': enrollment.get_status_display(),
+        'reversed_at': enrollment.reversed_at,
+        'reversal_reason': enrollment.reversal_reason,
+        'reversed_by_name': enrollment.reversed_by.full_name if enrollment.reversed_by_id else '',
+        'can_update_existing': not blockers,
+        'update_blockers': blockers,
+    }
+
+
+def re_enrollment_snapshot(enrollment):
+    """Capture mutable fields before a retained enrollment is reactivated."""
+    return {
+        'id': enrollment.id,
+        'status': enrollment.status,
+        'student_number': enrollment.student_number or '',
+        'branch_id': enrollment.branch_id,
+        'course_id': enrollment.course_id,
+        'course_name': enrollment.course.name if enrollment.course_id else '',
+        'original_walkin_course_id': enrollment.original_walkin_course_id,
+        'final_enrollment_course_id': enrollment.final_enrollment_course_id,
+        'counselor_id': enrollment.counselor_id,
+        'enrollment_date': enrollment.enrollment_date.isoformat() if enrollment.enrollment_date else None,
+        'start_date': enrollment.start_date.isoformat() if enrollment.start_date else None,
+        'batch_timing': enrollment.batch_timing or '',
+        'actual_fees': str(enrollment.actual_fees or 0),
+        'course_discount_amount': str(enrollment.course_discount_amount or 0),
+        'discount_amount': str(enrollment.discount_amount or 0),
+        'final_fees': str(enrollment.final_fees or 0),
+        'spot_conversion_discount_amount': str(enrollment.spot_conversion_discount_amount or 0),
+        'buddy_offer_amount': str(enrollment.buddy_offer_amount or 0),
+        'custom_payable_fee': (
+            str(enrollment.custom_payable_fee)
+            if enrollment.custom_payable_fee is not None else None
+        ),
+        'net_payable_fee': str(enrollment.net_payable_fee or 0),
+        'payment_schedule': enrollment.payment_schedule or [],
+        'payment_schedule_locked': enrollment.payment_schedule_locked,
+        'reversed_at': enrollment.reversed_at.isoformat() if enrollment.reversed_at else None,
+        'reversed_by_id': enrollment.reversed_by_id,
+        'reversal_reason': enrollment.reversal_reason or '',
+    }
+
+
+def reset_reenrollment_workflow(enrollment, user):
+    """Archive an unsigned workflow before a reversed record is reused.
+
+    Payment-bearing or signed records are rejected before this helper runs.
+    Unsigned rules records and their schedule are retained in the existing
+    reset-history audit model before a fresh Rules workflow begins.
+    """
+    signing = RulesSigningRequest.objects.select_for_update().filter(enrollment=enrollment).first()
+    previous_rules_status = signing.status if signing else RulesSigningRequest.Status.PENDING
+    previous_token = str(signing.token) if signing else ''
+    previous_signed = bool(
+        signing and (
+            signing.status == RulesSigningRequest.Status.SUBMITTED
+            or signing.signed_pdf
+            or signing.signed_pdf_file
+        )
+    )
+    EnrollmentRulesResetHistory.objects.create(
+        enrollment=enrollment,
+        reset_by=user,
+        reason='Re-enrollment started. Previous unsigned Rules workflow and payment schedule archived.',
+        previous_rules_status=previous_rules_status,
+        previous_signing_token=previous_token,
+        previous_schedule_locked=enrollment.payment_schedule_locked,
+        previous_payment_schedule=enrollment.payment_schedule or [],
+        previous_signed=previous_signed,
+        previous_signed_pdf=signing.signed_pdf.name if signing and signing.signed_pdf else None,
+        previous_signed_pdf_file=(
+            signing.signed_pdf_file
+            if signing and signing.signed_pdf_file and not signing.signed_pdf
+            else None
+        ),
+    )
+    if signing:
+        signing.token = uuid.uuid4()
+        signing.status = RulesSigningRequest.Status.PENDING
+        signing.sent_at = None
+        signing.submitted_at = None
+        signing.sent_by = None
+        signing.submitted_ip = None
+        signing.submitted_user_agent = ''
+        signing.selfie_image = None
+        signing.signature_image = None
+        signing.signed_pdf = None
+        signing.selfie_image_file = None
+        signing.signature_image_file = None
+        signing.signed_pdf_file = None
+        signing.save(update_fields=[
+            'token', 'status', 'sent_at', 'submitted_at', 'sent_by',
+            'submitted_ip', 'submitted_user_agent', 'selfie_image',
+            'signature_image', 'signed_pdf', 'selfie_image_file',
+            'signature_image_file', 'signed_pdf_file', 'updated_at',
+        ])
+
+    enrollment.payment_schedule = []
+    enrollment.payment_schedule_locked = False
+    enrollment.payment_schedule_finalized_at = None
+    enrollment.save(update_fields=[
+        'payment_schedule', 'payment_schedule_locked',
+        'payment_schedule_finalized_at', 'updated_at',
+    ])
+
+
+def apply_custom_payable_fee(data):
+    """Validate an optional special payable amount for the current fee quote."""
+    raw_value = data.get('custom_payable_fee')
+    if raw_value in (None, ''):
+        data['custom_payable_fee'] = None
+        return
+    try:
+        custom_payable_fee = Decimal(str(raw_value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError('Enter a valid special payable amount.')
+    if custom_payable_fee < 0:
+        raise ValueError('Special payable amount cannot be negative.')
+
+    normal_payable_fee = max(
+        Decimal(str(data.get('actual_fees') or 0))
+        - Decimal(str(data.get('course_discount_amount') or 0))
+        - Decimal(str(data.get('discount_amount') or 0))
+        - Decimal(str(data.get('spot_conversion_discount_amount') or 0))
+        - (Decimal('1500') if truthy_value(data.get('buddy_offer_applied')) else Decimal('0')),
+        Decimal('0'),
+    )
+    if custom_payable_fee > normal_payable_fee:
+        raise ValueError('Special payable amount cannot exceed the calculated payable fee.')
+    data['custom_payable_fee'] = custom_payable_fee
 
 
 def restored_walkin_status(walkin):
@@ -2289,8 +2479,12 @@ def build_signed_rules_pdf(enrollment, signature_bytes=None, selfie_bytes=None, 
 def create_enrollment_from_transfer_request(transfer_request, reviewer):
     from serializers import EnrollmentDetailSerializer
 
-    if transfer_request.enrollment_id or hasattr(transfer_request.walkin, 'enrollment'):
+    if transfer_request.enrollment_id or valid_walkin_enrollment(transfer_request.walkin):
         raise ValueError('This walk-in is already enrolled.')
+    if reversed_walkin_enrollments(transfer_request.walkin).exists():
+        raise ValueError(
+            'This walk-in has a reversed enrollment. Choose Update Existing Enrollment or Create New Enrollment from the walk-in first.'
+        )
 
     payload = dict(transfer_request.enrollment_payload or {})
     payload['branch'] = transfer_request.requested_branch_id
@@ -4021,15 +4215,38 @@ class LeadFilter(django_filters.FilterSet):
             return queryset
         if value in {choice[0] for choice in Lead.CounselorStatus.choices} or value in LEAD_STATUS_FILTER_ALIASES:
             return filter_candidate_status(queryset, value, Lead, LEAD_STATUS_FILTER_ALIASES)
-        enrollment_lookup = Q(enrollments__isnull=False) | Q(walkin__enrollment__isnull=False)
-        walkin_lookup = Q(walkin__isnull=False)
+        # Use a correlated subquery rather than a reverse-relation exclusion.
+        # The latter can incorrectly remove a lead that has both a historical
+        # reversed enrollment and a separate, live enrollment.
+        queryset = queryset.annotate(
+            _filter_has_active_enrollment=Exists(
+                Enrollment.objects.filter(
+                    Q(lead_id=OuterRef('pk')) | Q(walkin__lead_id=OuterRef('pk')),
+                    is_deleted=False,
+                ).exclude(status=Enrollment.Status.REVERSED_TO_WALKIN)
+            ),
+            _filter_has_walkin_record=Exists(
+                WalkIn.objects.filter(lead_id=OuterRef('pk'), is_deleted=False)
+            ),
+        )
         if value in (Lead.Status.ENROLLED, Lead.Status.CONVERTED):
-            return queryset.filter(enrollment_lookup).distinct()
+            return queryset.filter(_filter_has_active_enrollment=True)
         if value in (Lead.Status.CONVERTED_TO_WALKIN, Lead.Status.WALK_IN):
-            return queryset.filter(walkin_lookup).exclude(enrollment_lookup).distinct()
+            return queryset.filter(
+                _filter_has_walkin_record=True,
+                _filter_has_active_enrollment=False,
+            )
         if value == Lead.Status.LOST:
-            return queryset.filter(status=Lead.Status.LOST).exclude(enrollment_lookup).exclude(walkin_lookup).distinct()
-        return queryset.filter(status=value).exclude(enrollment_lookup).exclude(walkin_lookup).distinct()
+            return queryset.filter(
+                status=Lead.Status.LOST,
+                _filter_has_active_enrollment=False,
+                _filter_has_walkin_record=False,
+            )
+        return queryset.filter(
+            status=value,
+            _filter_has_active_enrollment=False,
+            _filter_has_walkin_record=False,
+        )
 
     def filter_next_follow_up_date_from(self, queryset, name, value):
         if not value or 'next_follow_up_date' in missing_model_columns(Lead, ['next_follow_up_date']):
@@ -4098,7 +4315,7 @@ class LeadViewSet(viewsets.ModelViewSet):
                     Enrollment.objects.filter(
                         Q(lead_id=OuterRef('pk')) | Q(walkin__lead_id=OuterRef('pk')),
                         is_deleted=False,
-                    )
+                    ).exclude(status=Enrollment.Status.REVERSED_TO_WALKIN)
                 ),
             )
         else:
@@ -4340,7 +4557,7 @@ class LeadViewSet(viewsets.ModelViewSet):
             has_enrollment = Enrollment.objects.filter(
                 Q(lead_id=lead.id) | Q(walkin__lead_id=lead.id),
                 is_deleted=False,
-            ).exists()
+            ).exclude(status=Enrollment.Status.REVERSED_TO_WALKIN).exists()
             converted = bool(lead.converted_to_type) or lead.status in {
                 Lead.Status.CONVERTED,
                 Lead.Status.CONVERTED_TO_WALKIN,
@@ -4820,6 +5037,334 @@ class LeadViewSet(viewsets.ModelViewSet):
         if isinstance(result, Response):
             return result
         return Response(WalkInDetailSerializer(walkin).data, status=result)
+
+    def _walkin_re_enrollment_options(self, request, pk=None):
+        """Expose active and reversed enrollment state for the conversion UI."""
+        walkin = self.get_object()
+        active_enrollment = valid_walkin_enrollment(walkin)
+        reversed_enrollments = list(reversed_walkin_enrollments(walkin))
+        return Response({
+            'walkin_id': walkin.id,
+            'active_enrollment': (
+                {
+                    'id': active_enrollment.id,
+                    'student_number': active_enrollment.student_number,
+                    'course_name': active_enrollment.course.name if active_enrollment.course_id else '',
+                    'enrollment_date': active_enrollment.enrollment_date,
+                    'status': active_enrollment.status,
+                    'status_display': active_enrollment.get_status_display(),
+                }
+                if active_enrollment else None
+            ),
+            'reversed_enrollments': [
+                re_enrollment_choice_payload(enrollment)
+                for enrollment in reversed_enrollments
+            ],
+        })
+
+    def _conversion_branch(self, request, walkin, data):
+        """Validate the target branch without bypassing staff branch scope."""
+        requested_branch_id = data.get('branch') or walkin.branch_id
+        if not requested_branch_id:
+            return None, Response(
+                {'detail': 'Please select a valid branch.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not request.user.is_super_admin:
+            if not request.user.branch_id:
+                return None, Response(
+                    {'detail': 'Your account is not assigned to a branch.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if walkin.branch_id != request.user.branch_id:
+                return None, Response(
+                    {'detail': 'You do not have permission to enroll this walk-in.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if str(requested_branch_id) != str(walkin.branch_id):
+                return None, Response(
+                    {'detail': 'Only admin can change a walk-in branch during enrollment.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            data['branch'] = walkin.branch_id
+
+        branch = Branch.objects.filter(pk=data.get('branch') or requested_branch_id, is_active=True).first()
+        if not branch:
+            return None, Response(
+                {'detail': 'Please select a valid active branch.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        data['branch'] = branch.id
+        return branch, None
+
+    def _walkin_reenrollment_conversion_implementation(self, request, pk=None):
+        """Convert a walk-in, with an explicit workflow for re-enrollment."""
+        walkin = self.get_object()
+        from serializers import EnrollmentDetailSerializer
+
+        data = request.data.copy()
+        re_enrollment_action = str(data.pop('re_enrollment_action', '') or '').strip()
+        selected_reversed_id = data.pop('reversed_enrollment_id', None)
+        # Conversion input may set the new course/fees/schedule, but it must
+        # never overwrite reversal, deletion, identity, or prior-audit fields
+        # on a reused record.  Those values are controlled by this workflow.
+        for field_name in (
+            'walkin', 'lead', 'student_number', 'status', 'is_deleted',
+            'deleted_at', 'deleted_by', 'reversed_at', 'reversed_by',
+            'reversal_reason', 're_enrollment_of', 're_enrolled_at',
+            're_enrolled_by', 'created_by', 'enrolled_by', 'counselor',
+            'original_walkin_course', 'final_enrollment_course',
+            'payment_schedule_locked', 'payment_schedule_finalized_at',
+        ):
+            data.pop(field_name, None)
+        branch, branch_error = self._conversion_branch(request, walkin, data)
+        if branch_error:
+            return branch_error
+
+        try:
+            with transaction.atomic():
+                # Every conversion starts by locking the shared walk-in.  This
+                # serializes concurrent decisions before active/reversed rows
+                # are inspected or a new record can be inserted.
+                locked_walkin = WalkIn.objects.select_for_update().filter(pk=walkin.pk).first()
+                if not locked_walkin:
+                    return Response({'detail': 'Walk-in not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+                active_enrollment = active_walkin_enrollments(locked_walkin, for_update=True).first()
+                if active_enrollment:
+                    return Response(
+                        {
+                            'detail': 'This walk-in already has an active enrollment.',
+                            'code': 'active_enrollment_exists',
+                            'enrollment_id': active_enrollment.id,
+                            'active_enrollment': re_enrollment_choice_payload(active_enrollment),
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                reversed_enrollments = list(reversed_walkin_enrollments(locked_walkin, for_update=True))
+                selected_reversed_enrollment = None
+                previous_enrollment_snapshot = {}
+                if reversed_enrollments:
+                    choices = [
+                        re_enrollment_choice_payload(enrollment)
+                        for enrollment in reversed_enrollments
+                    ]
+                    if not re_enrollment_action:
+                        return Response(
+                            {
+                                'detail': 'Previous enrollment found. How would you like to proceed?',
+                                'code': 're_enrollment_choice_required',
+                                'reversed_enrollments': choices,
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                    if re_enrollment_action not in {
+                        EnrollmentReenrollmentHistory.Action.UPDATE_EXISTING,
+                        EnrollmentReenrollmentHistory.Action.CREATE_NEW,
+                    }:
+                        return Response(
+                            {'detail': 'Choose Update Existing Enrollment or Create New Enrollment.'},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    try:
+                        selected_reversed_id = int(selected_reversed_id)
+                    except (TypeError, ValueError):
+                        selected_reversed_id = None
+                    selected_reversed_enrollment = next(
+                        (enrollment for enrollment in reversed_enrollments if enrollment.id == selected_reversed_id),
+                        None,
+                    )
+                    if not selected_reversed_enrollment:
+                        return Response(
+                            {
+                                'detail': 'Select one of the reversed enrollments shown for this walk-in.',
+                                'code': 'reversed_enrollment_selection_required',
+                                'reversed_enrollments': choices,
+                            },
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    if re_enrollment_action == EnrollmentReenrollmentHistory.Action.UPDATE_EXISTING:
+                        blockers = re_enrollment_update_blockers(selected_reversed_enrollment)
+                        if blockers:
+                            return Response(
+                                {
+                                    'detail': 'The selected enrollment cannot be safely reused. Create a new enrollment instead.',
+                                    'code': 're_enrollment_update_unavailable',
+                                    'enrollment_id': selected_reversed_enrollment.id,
+                                    'update_blockers': blockers,
+                                    'reversed_enrollments': choices,
+                                },
+                                status=status.HTTP_409_CONFLICT,
+                            )
+                    previous_enrollment_snapshot = re_enrollment_snapshot(selected_reversed_enrollment)
+                elif re_enrollment_action:
+                    return Response(
+                        {'detail': 'No reversed enrollment is available for the selected re-enrollment action.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                # A stale metadata pointer must not become a second source of
+                # duplicate validation.  Clear it only after the true linked
+                # enrollment state has been checked under the row lock.
+                clear_stale_walkin_conversion(locked_walkin)
+                locked_walkin.refresh_from_db()
+
+                data.setdefault('name', locked_walkin.name)
+                data.setdefault('phone', locked_walkin.phone)
+                data.setdefault('email', locked_walkin.email)
+                data.setdefault('dob', locked_walkin.dob)
+                data.setdefault('location', locked_walkin.location)
+                data.setdefault('pincode', locked_walkin.pincode)
+                data.setdefault('source', locked_walkin.source)
+                data.setdefault('preferred_timing', locked_walkin.preferred_timing)
+                data.setdefault('qualification', locked_walkin.qualification)
+                data.setdefault('degree', locked_walkin.degree)
+                for field_name in QUALIFICATION_KPI_FIELDS:
+                    data.setdefault(field_name, getattr(locked_walkin, field_name, ''))
+                for field_name in (
+                    'counselor_status', 'competitor_status', 'follow_up_priority',
+                    'conversion_probability', 'remarks', 'is_important',
+                ):
+                    data.setdefault(field_name, getattr(locked_walkin, field_name, ''))
+                data.setdefault('demo_class', locked_walkin.demo_class)
+                data.setdefault('interested_global_certification', locked_walkin.interested_global_certification)
+                data.setdefault('branch', branch.id)
+                data.setdefault('course', locked_walkin.course_id)
+                if not str(data.get('batch_timing') or '').strip():
+                    data['batch_timing'] = locked_walkin.get_preferred_timing_display() or ''
+
+                required_fields = [
+                    'name', 'phone', 'course', 'branch', 'preferred_timing',
+                    'enrollment_date', 'start_date',
+                ]
+                missing = [field for field in required_fields if data.get(field) in (None, '')]
+                if missing:
+                    return Response(
+                        {'detail': 'Please complete all mandatory fields.', 'missing_fields': missing},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                course = Course.objects.filter(pk=data.get('course')).first()
+                if not course:
+                    return Response({'detail': 'Please select a valid course.'}, status=status.HTTP_400_BAD_REQUEST)
+
+                data['actual_fees'] = data.get('actual_fees') or course.actual_fees
+                try:
+                    apply_enrollment_discount(data, course, branch.id)
+                    apply_spot_conversion_discount(data, locked_walkin)
+                    apply_custom_payable_fee(data)
+                except ValueError as exc:
+                    return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+                preferred_counselor = (
+                    locked_walkin.counseling_by
+                    or locked_walkin.assigned_to
+                    or locked_walkin.created_by
+                )
+                if preferred_counselor and preferred_counselor.branch_id != branch.id:
+                    preferred_counselor = None
+                if not preferred_counselor and request.user.branch_id == branch.id:
+                    preferred_counselor = request.user
+
+                previous_status = None
+                if re_enrollment_action == EnrollmentReenrollmentHistory.Action.UPDATE_EXISTING:
+                    previous_status = selected_reversed_enrollment.status
+                    serializer = EnrollmentDetailSerializer(
+                        selected_reversed_enrollment,
+                        data=data,
+                        context={'request': request, 'walkin': locked_walkin},
+                    )
+                    serializer.is_valid(raise_exception=True)
+                    reset_reenrollment_workflow(selected_reversed_enrollment, request.user)
+                    enrollment = serializer.save(
+                        walkin=locked_walkin,
+                        final_enrollment_course=course,
+                        enrolled_by=request.user,
+                        counselor=preferred_counselor,
+                        status=Enrollment.Status.PENDING_RULES,
+                        re_enrolled_at=timezone.now(),
+                        re_enrolled_by=request.user,
+                        custom_payable_fee=data.get('custom_payable_fee'),
+                    )
+                else:
+                    serializer = EnrollmentDetailSerializer(
+                        data=data,
+                        context={'request': request, 'walkin': locked_walkin},
+                    )
+                    serializer.is_valid(raise_exception=True)
+                    enrollment = serializer.save(
+                        walkin=locked_walkin,
+                        original_walkin_course=locked_walkin.course,
+                        final_enrollment_course=course,
+                        enrolled_by=request.user,
+                        created_by=request.user,
+                        counselor=preferred_counselor,
+                        status=Enrollment.Status.PENDING_RULES,
+                        re_enrollment_of=selected_reversed_enrollment,
+                        re_enrolled_at=timezone.now() if selected_reversed_enrollment else None,
+                        re_enrolled_by=request.user if selected_reversed_enrollment else None,
+                        custom_payable_fee=data.get('custom_payable_fee'),
+                    )
+
+                enrollment.refresh_from_db()
+                if selected_reversed_enrollment:
+                    EnrollmentReenrollmentHistory.objects.create(
+                        previous_enrollment=selected_reversed_enrollment,
+                        resulting_enrollment=enrollment,
+                        action=re_enrollment_action,
+                        re_enrolled_at=enrollment.re_enrolled_at or timezone.now(),
+                        re_enrolled_by=request.user,
+                        previous_reversed_at=selected_reversed_enrollment.reversed_at,
+                        previous_reversed_by=selected_reversed_enrollment.reversed_by,
+                        previous_reversal_reason=selected_reversed_enrollment.reversal_reason,
+                        previous_enrollment_snapshot=previous_enrollment_snapshot,
+                    )
+                    if previous_status:
+                        create_status_history(
+                            enrollment,
+                            CandidateStatusHistory.RecordType.ENROLLMENT,
+                            previous_status,
+                            enrollment.status,
+                            request.user,
+                            'Re-enrolled from the retained reversed enrollment workflow.',
+                        )
+
+                mark_walkin_enrollment_converted(locked_walkin, enrollment, request.user, data)
+        except IntegrityError:
+            logger.exception('Concurrent walk-in conversion prevented for walk-in %s.', walkin.id)
+            return Response(
+                {'detail': 'An active enrollment was created for this walk-in. Please refresh and try again.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        except OperationalError:
+            logger.exception('Concurrent walk-in conversion could not acquire the required row lock for walk-in %s.', walkin.id)
+            return Response(
+                {'detail': 'Another enrollment conversion is in progress. Please refresh and try again.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        clear_follow_up_notifications_for_record(FollowUp.RecordType.WALKIN, walkin.id)
+        resolve_public_walkin_notifications(walkin.id)
+        if selected_reversed_enrollment:
+            notify_admin_users(
+                'Candidate Re-enrolled',
+                f'{enrollment.name} was re-enrolled using {re_enrollment_action.replace("_", " ")}.',
+                Notification.NType.INFO,
+                f'/enrollments/{enrollment.id}',
+                category=Notification.Category.INFO,
+            )
+        else:
+            notify_admin_enrollment_created(enrollment, request.user)
+        response_status = (
+            status.HTTP_200_OK
+            if re_enrollment_action == EnrollmentReenrollmentHistory.Action.UPDATE_EXISTING
+            else status.HTTP_201_CREATED
+        )
+        response_data = EnrollmentDetailSerializer(enrollment, context={'request': request}).data
+        if selected_reversed_enrollment:
+            response_data['re_enrollment_action'] = re_enrollment_action
+            response_data['previous_enrollment_id'] = selected_reversed_enrollment.id
+        return Response(response_data, status=response_status)
 
     @action(detail=True, methods=['post'], url_path='convert-to-enrollment')
     def convert_to_enrollment(self, request, pk=None):
@@ -7602,7 +8147,9 @@ class WalkInViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         if self.action == 'list':
-            qs = visible_candidate_queryset(WalkIn.objects.select_related('course', 'branch', 'assigned_to', 'created_by', 'enrollment'))
+            qs = visible_candidate_queryset(
+                WalkIn.objects.select_related('course', 'branch', 'assigned_to', 'created_by').prefetch_related('enrollments')
+            )
             latest_follow_up = FollowUp.objects.filter(
                 record_type=FollowUp.RecordType.WALKIN,
                 record_id=OuterRef('pk'),
@@ -7612,7 +8159,9 @@ class WalkInViewSet(viewsets.ModelViewSet):
                 latest_follow_up_at=Subquery(latest_follow_up.values('created_at')[:1]),
             )
         else:
-            qs = visible_candidate_queryset(WalkIn.objects.select_related('course','branch','assigned_to','created_by','lead','enrollment'))
+            qs = visible_candidate_queryset(
+                WalkIn.objects.select_related('course', 'branch', 'assigned_to', 'created_by', 'lead').prefetch_related('enrollments')
+            )
         missing_columns = missing_model_columns(WalkIn, [
             'qualification', 'degree', 'profession', 'year_of_passing',
             'college_company', 'preferred_timing', 'interested_global_certification',
@@ -8009,8 +8558,19 @@ class WalkInViewSet(viewsets.ModelViewSet):
         clear_follow_up_notifications_for_record(FollowUp.RecordType.WALKIN, walkin.id)
         return response
 
+    # The implementation lives with the shared conversion helpers above; bind
+    # its branch validator here so the endpoint remains a WalkIn action.
+    _conversion_branch = LeadViewSet._conversion_branch
+
+    @action(detail=True, methods=['get'], url_path='re-enrollment-options')
+    def re_enrollment_options(self, request, pk=None):
+        return LeadViewSet._walkin_re_enrollment_options(self, request, pk)
+
     @action(detail=True, methods=['post'], url_path='convert-to-enrollment')
     def convert_to_enrollment(self, request, pk=None):
+        return LeadViewSet._walkin_reenrollment_conversion_implementation(self, request, pk)
+
+    def _legacy_convert_to_enrollment(self, request, pk=None):
         """Convert walk-in to confirmed enrollment."""
         walkin = self.get_object()
         from serializers import EnrollmentDetailSerializer
@@ -10694,22 +11254,26 @@ class EnrollmentViewSet(viewsets.ModelViewSet):
         recovered_walkin = False
         try:
             with transaction.atomic():
-                # Do not use the normal detail queryset here.  It select_relateds
-                # nullable relationships; PostgreSQL refuses ``FOR UPDATE`` on
-                # the nullable side of that outer join before this action can make
-                # any changes.  Lock each row explicitly instead.
+                # Lock the parent walk-in first, matching conversion's lock
+                # order.  This prevents a reverse and re-enrollment request
+                # from observing each other's half-completed lifecycle state.
                 enrollment_queryset = visible_candidate_queryset(Enrollment.objects.all())
                 if not request.user.is_super_admin:
                     enrollment_queryset = enrollment_queryset.filter(branch=request.user.branch)
-                enrollment = enrollment_queryset.select_for_update().filter(pk=pk).first()
-                if not enrollment:
+                enrollment_pointer = enrollment_queryset.filter(pk=pk).values('id', 'walkin_id').first()
+                if not enrollment_pointer:
                     return Response({'detail': 'Enrollment not found.'}, status=status.HTTP_404_NOT_FOUND)
-
-                walkin = WalkIn.objects.select_for_update().filter(pk=enrollment.walkin_id).first()
+                walkin = WalkIn.objects.select_for_update().filter(pk=enrollment_pointer['walkin_id']).first()
                 if not walkin:
                     return Response(
                         {'detail': 'Only enrollments created from a walk-in can be reversed.'},
                         status=status.HTTP_400_BAD_REQUEST,
+                    )
+                enrollment = enrollment_queryset.select_for_update().filter(pk=pk).first()
+                if not enrollment or enrollment.walkin_id != walkin.id:
+                    return Response(
+                        {'detail': 'The enrollment conversion changed. Please refresh and try again.'},
+                        status=status.HTTP_409_CONFLICT,
                     )
 
                 link_error = walkin_reversal_link_error(walkin, enrollment)
@@ -10740,7 +11304,15 @@ class EnrollmentViewSet(viewsets.ModelViewSet):
                             status=status.HTTP_400_BAD_REQUEST,
                         )
                     signing = RulesSigningRequest.objects.filter(enrollment=enrollment).first()
-                    if signing and signing.status == RulesSigningRequest.Status.SUBMITTED:
+                    if signing and (
+                        signing.status == RulesSigningRequest.Status.SUBMITTED
+                        or signing.signed_pdf
+                        or signing.signed_pdf_file
+                        or signing.selfie_image
+                        or signing.selfie_image_file
+                        or signing.signature_image
+                        or signing.signature_image_file
+                    ):
                         return Response(
                             {'detail': 'An enrollment with signed Rules & Regulations cannot be reversed.'},
                             status=status.HTTP_400_BAD_REQUEST,
@@ -10903,7 +11475,9 @@ class EnrollmentViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         # Direct enrollment creation uses the same snapshot/calculation path
-        # as lead and walk-in conversions.
+        # as lead and walk-in conversions.  A linked walk-in must use the
+        # explicit conversion/re-enrollment endpoint so historical reversals
+        # cannot be bypassed by a raw Enrollment POST.
         course = serializer.validated_data['course']
         fee_data = {
             'discount': getattr(serializer.validated_data.get('discount'), 'id', None),
@@ -10921,11 +11495,51 @@ class EnrollmentViewSet(viewsets.ModelViewSet):
             'discount_application_basis', 'course_discount_amount',
         ):
             serializer.validated_data[field_name] = fee_data.get(field_name)
-        enrollment = serializer.save(
-            enrolled_by=self.request.user,
-            created_by=self.request.user,
-            counselor=serializer.validated_data.get('counselor') or self.request.user,
-        )
+
+        walkin = serializer.validated_data.get('walkin')
+        if walkin:
+            requested_branch = serializer.validated_data.get('branch') or walkin.branch
+            if not self.request.user.is_super_admin:
+                if (
+                    not self.request.user.branch_id
+                    or walkin.branch_id != self.request.user.branch_id
+                    or not requested_branch
+                    or requested_branch.id != self.request.user.branch_id
+                ):
+                    raise DRFValidationError({
+                        'walkin': 'You can create a linked enrollment only for a walk-in in your branch.'
+                    })
+            with transaction.atomic():
+                locked_walkin = WalkIn.objects.select_for_update().filter(pk=walkin.pk).first()
+                if not locked_walkin:
+                    raise DRFValidationError({'walkin': 'Walk-in not found.'})
+                if active_walkin_enrollments(locked_walkin, for_update=True).exists():
+                    raise DRFValidationError({
+                        'walkin': 'This walk-in already has an active enrollment.'
+                    })
+                if reversed_walkin_enrollments(locked_walkin, for_update=True).exists():
+                    raise DRFValidationError({
+                        'walkin': (
+                            'Use the walk-in conversion workflow to choose Update Existing Enrollment or Create New Enrollment.'
+                        )
+                    })
+                try:
+                    enrollment = serializer.save(
+                        walkin=locked_walkin,
+                        enrolled_by=self.request.user,
+                        created_by=self.request.user,
+                        counselor=serializer.validated_data.get('counselor') or self.request.user,
+                    )
+                except IntegrityError as exc:
+                    raise DRFValidationError({
+                        'walkin': 'An active enrollment was just created for this walk-in. Refresh and try again.'
+                    }) from exc
+        else:
+            enrollment = serializer.save(
+                enrolled_by=self.request.user,
+                created_by=self.request.user,
+                counselor=serializer.validated_data.get('counselor') or self.request.user,
+            )
         notify_admin_enrollment_created(enrollment, self.request.user)
 
     def update(self, request, *args, **kwargs):
@@ -14192,7 +14806,9 @@ class DeleteCandidatesView(APIView):
         if model is Lead:
             return Lead.objects.select_related('branch', 'course', 'created_by', 'deleted_by', 'walkin')
         if model is WalkIn:
-            return WalkIn.objects.select_related('branch', 'course', 'created_by', 'deleted_by', 'lead', 'enrollment')
+            return WalkIn.objects.select_related(
+                'branch', 'course', 'created_by', 'deleted_by', 'lead'
+            ).prefetch_related('enrollments')
         return Enrollment.objects.select_related('branch', 'course', 'created_by', 'enrolled_by', 'deleted_by', 'lead', 'walkin', 'walkin__lead')
 
     def filtered_queryset(self, model, request, deleted):

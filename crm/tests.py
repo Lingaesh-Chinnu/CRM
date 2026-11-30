@@ -15,7 +15,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from crm.models import AdminReceipt, Branch, BranchTarget, CandidateStatusHistory, CounselorChangeRequest, Course, CourseChangeHistory, CourseChangeRequest, Enrollment, EnrollmentCounselorChangeHistory, EnrollmentRulesResetHistory, FollowUp, Lead, LeadTransferHistory, Notification, Payment, PaymentInstallment, PaymentProof, PaymentReasonMessage, PaymentReasonRequest, RulesRegulationsDocument, RulesSigningRequest, UserMonthlyRating, WalkIn, WalkInAssignmentChangeRequest, WhatsAppMessage, get_default_installment_schedule
+from crm.models import AdminReceipt, Branch, BranchTarget, CandidateStatusHistory, CounselorChangeRequest, Course, CourseChangeHistory, CourseChangeRequest, Enrollment, EnrollmentCounselorChangeHistory, EnrollmentReenrollmentHistory, EnrollmentRulesResetHistory, FollowUp, Lead, LeadTransferHistory, Notification, Payment, PaymentInstallment, PaymentProof, PaymentReasonMessage, PaymentReasonRequest, RulesRegulationsDocument, RulesSigningRequest, UserMonthlyRating, WalkIn, WalkInAssignmentChangeRequest, WhatsAppMessage, get_default_installment_schedule
 from views import apply_enrollment_discount
 
 
@@ -2187,16 +2187,16 @@ class PublicWalkInFormTests(APITestCase):
             active_rows = active_list_response.data.get('results', active_list_response.data)
             self.assertIn(walkin.id, [row['id'] for row in active_rows])
 
-        # A subsequent conversion request must not use the retained audit row
-        # to mark this now-active walk-in as converted again or create a second
-        # enrollment record.
-        duplicate_response = self.client.post(
+        # A subsequent conversion detects retained history from the linked
+        # enrollment rows, rather than relying on cleared conversion metadata.
+        choice_response = self.client.post(
             f'/api/walkins/{first_walkin.id}/convert-to-enrollment/',
             {},
             format='json',
         )
-        self.assertEqual(duplicate_response.status_code, 409, duplicate_response.data)
-        self.assertEqual(duplicate_response.data['enrollment_id'], first_enrollment.id)
+        self.assertEqual(choice_response.status_code, 409, choice_response.data)
+        self.assertEqual(choice_response.data['code'], 're_enrollment_choice_required')
+        self.assertEqual(choice_response.data['reversed_enrollments'][0]['id'], first_enrollment.id)
         first_walkin.refresh_from_db()
         self.assertEqual(first_walkin.status, WalkIn.Status.NEW)
         self.assertEqual(Enrollment.objects.filter(walkin=first_walkin).count(), 1)
@@ -2232,6 +2232,461 @@ class PublicWalkInFormTests(APITestCase):
         self.assertIsNone(first_walkin.converted_record_id)
         self.assertIsNone(first_walkin.converted_at)
         self.assertIsNone(first_walkin.converted_by_id)
+
+    def _re_enrollment_walkin(self, suffix):
+        return WalkIn.objects.create(
+            branch=self.branch,
+            course=self.course,
+            assigned_to=self.staff,
+            counseling_by=self.staff,
+            created_by=self.staff,
+            name=f'Re-enrollment Candidate {suffix}',
+            phone=f'901000{suffix}',
+            email=f're-enroll-{suffix}@example.com',
+            location='Coimbatore',
+            pincode='641001',
+            qualification=WalkIn.Qualification.GRADUATE,
+            degree='BCA',
+            preferred_timing=WalkIn.PreferredTiming.WEEKDAY_MORNING,
+            source=WalkIn.Source.DIRECT,
+            visit_date='2026-11-20',
+        )
+
+    def _re_enrollment_payload(self, walkin, **overrides):
+        payload = {
+            'branch': self.branch.id,
+            'name': walkin.name,
+            'phone': walkin.phone,
+            'email': walkin.email,
+            'location': walkin.location,
+            'pincode': walkin.pincode,
+            'qualification': walkin.qualification,
+            'degree': walkin.degree,
+            'course': self.final_course.id,
+            'preferred_timing': walkin.preferred_timing,
+            'enrollment_date': '2026-11-30',
+            'start_date': '2026-12-01',
+        }
+        payload.update(overrides)
+        return payload
+
+    def _create_reversed_enrollment(self, suffix):
+        walkin = self._re_enrollment_walkin(suffix)
+        initial_payload = self._re_enrollment_payload(
+            walkin,
+            course=self.course.id,
+            enrollment_date='2026-11-20',
+            start_date='2026-12-01',
+        )
+        self.client.force_authenticate(self.staff)
+        conversion = self.client.post(
+            f'/api/walkins/{walkin.id}/convert-to-enrollment/',
+            initial_payload,
+            format='json',
+        )
+        self.assertEqual(conversion.status_code, 201, conversion.data)
+        enrollment = Enrollment.objects.get(pk=conversion.data['id'])
+        reversal_reason = f'Candidate needs to reconsider before joining ({suffix}).'
+        reversal = self.client.post(
+            f'/api/enrollments/{enrollment.id}/reverse-to-walkin/',
+            {'reversal_reason': reversal_reason},
+            format='json',
+        )
+        self.assertEqual(reversal.status_code, 200, reversal.data)
+        enrollment.refresh_from_db()
+        walkin.refresh_from_db()
+        return walkin, enrollment, reversal_reason
+
+    def test_reversed_enrollment_can_be_reactivated_without_losing_reversal_audit(self):
+        walkin, enrollment, reversal_reason = self._create_reversed_enrollment('3001')
+        original_reversed_at = enrollment.reversed_at
+        original_course = enrollment.original_walkin_course
+        original_course_id = enrollment.course_id
+        original_net_payable_fee = enrollment.net_payable_fee
+        payload = self._re_enrollment_payload(
+            walkin,
+            custom_payable_fee='12000.00',
+            reversal_reason='Attempt to overwrite reversal audit.',
+            status=Enrollment.Status.ACTIVE,
+            payment_schedule=[
+                {'label': 'Enrollment', 'amount': 5000, 'due_date': '2026-11-30'},
+                {'label': '1st Installment', 'amount': 7000, 'due_date': '2026-12-01'},
+            ],
+        )
+
+        options = self.client.get(f'/api/walkins/{walkin.id}/re-enrollment-options/')
+        self.assertEqual(options.status_code, 200, options.data)
+        self.assertIsNone(options.data['active_enrollment'])
+        self.assertEqual(options.data['reversed_enrollments'][0]['id'], enrollment.id)
+        self.assertEqual(options.data['reversed_enrollments'][0]['status'], Enrollment.Status.REVERSED_TO_WALKIN)
+
+        choice = self.client.post(
+            f'/api/walkins/{walkin.id}/convert-to-enrollment/',
+            payload,
+            format='json',
+        )
+        self.assertEqual(choice.status_code, 409, choice.data)
+        self.assertEqual(choice.data['code'], 're_enrollment_choice_required')
+        self.assertEqual(choice.data['reversed_enrollments'][0]['id'], enrollment.id)
+        self.assertTrue(choice.data['reversed_enrollments'][0]['can_update_existing'])
+
+        response = self.client.post(
+            f'/api/walkins/{walkin.id}/convert-to-enrollment/',
+            {
+                **payload,
+                're_enrollment_action': EnrollmentReenrollmentHistory.Action.UPDATE_EXISTING,
+                'reversed_enrollment_id': enrollment.id,
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['id'], enrollment.id)
+        self.assertEqual(response.data['re_enrollment_action'], EnrollmentReenrollmentHistory.Action.UPDATE_EXISTING)
+
+        enrollment.refresh_from_db()
+        walkin.refresh_from_db()
+        self.assertEqual(enrollment.status, Enrollment.Status.PENDING_RULES)
+        self.assertEqual(enrollment.course_id, self.final_course.id)
+        self.assertEqual(enrollment.original_walkin_course_id, original_course.id)
+        self.assertEqual(enrollment.reversal_reason, reversal_reason)
+        self.assertEqual(enrollment.reversed_at, original_reversed_at)
+        self.assertEqual(enrollment.reversed_by_id, self.staff.id)
+        self.assertEqual(enrollment.re_enrolled_by_id, self.staff.id)
+        self.assertIsNotNone(enrollment.re_enrolled_at)
+        self.assertEqual(enrollment.custom_payable_fee, Decimal('12000.00'))
+        self.assertEqual(enrollment.net_payable_fee, Decimal('12000.00'))
+        self.assertEqual(enrollment.payment_schedule, payload['payment_schedule'])
+        self.assertFalse(enrollment.payment_schedule_locked)
+        self.assertEqual(walkin.converted_record_id, enrollment.id)
+        self.assertEqual(walkin.status, WalkIn.Status.CONVERTED)
+        self.assertTrue(EnrollmentRulesResetHistory.objects.filter(enrollment=enrollment).exists())
+        event = EnrollmentReenrollmentHistory.objects.get(resulting_enrollment=enrollment)
+        self.assertEqual(event.previous_enrollment_id, enrollment.id)
+        self.assertEqual(event.action, EnrollmentReenrollmentHistory.Action.UPDATE_EXISTING)
+        self.assertEqual(event.previous_reversal_reason, reversal_reason)
+        self.assertEqual(event.previous_enrollment_snapshot['course_id'], original_course_id)
+        self.assertEqual(event.previous_enrollment_snapshot['net_payable_fee'], str(original_net_payable_fee))
+        self.assertEqual(event.previous_enrollment_snapshot['reversal_reason'], reversal_reason)
+        self.assertTrue(CandidateStatusHistory.objects.filter(
+            record_type=CandidateStatusHistory.RecordType.ENROLLMENT,
+            record_id=enrollment.id,
+            old_status=Enrollment.Status.REVERSED_TO_WALKIN,
+            new_status=Enrollment.Status.PENDING_RULES,
+        ).exists())
+
+        schedule_response = self.client.post(
+            f'/api/enrollments/{enrollment.id}/payment-schedule/',
+            {
+                'payment_schedule': [
+                    {'label': 'Enrollment', 'amount': 5000, 'due_date': '2026-11-30'},
+                    {'label': '1st Installment', 'amount': 7000, 'due_date': '2026-12-01'},
+                ],
+            },
+            format='json',
+        )
+        self.assertEqual(schedule_response.status_code, 200, schedule_response.data)
+        enrolled_response = self.client.post(f'/api/enrollments/{enrollment.id}/enroll-student/')
+        self.assertEqual(enrolled_response.status_code, 200, enrolled_response.data)
+        enrollment.refresh_from_db()
+        self.assertEqual(enrollment.status, Enrollment.Status.ACTIVE)
+        self.assertTrue(enrollment.student_number)
+        self.assertTrue(enrollment.student_number.startswith('STU'))
+
+    def test_reversed_enrollment_can_create_new_record_and_preserve_old_financial_history(self):
+        walkin, previous, reversal_reason = self._create_reversed_enrollment('3002')
+        previous.payment_schedule = [
+            {'label': 'Old Enrollment', 'amount': 10000, 'due_date': '2026-11-20'},
+        ]
+        previous.save(update_fields=['payment_schedule', 'updated_at'])
+        original_reversed_at = previous.reversed_at
+        payload = self._re_enrollment_payload(walkin)
+
+        response = self.client.post(
+            f'/api/walkins/{walkin.id}/convert-to-enrollment/',
+            {
+                **payload,
+                're_enrollment_action': EnrollmentReenrollmentHistory.Action.CREATE_NEW,
+                'reversed_enrollment_id': previous.id,
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        current = Enrollment.objects.get(pk=response.data['id'])
+        previous.refresh_from_db()
+        self.assertNotEqual(current.id, previous.id)
+        self.assertEqual(current.walkin_id, walkin.id)
+        self.assertEqual(current.re_enrollment_of_id, previous.id)
+        self.assertEqual(current.status, Enrollment.Status.PENDING_RULES)
+        self.assertEqual(current.re_enrolled_by_id, self.staff.id)
+        self.assertIsNotNone(current.re_enrolled_at)
+        self.assertEqual(previous.status, Enrollment.Status.REVERSED_TO_WALKIN)
+        self.assertEqual(previous.reversal_reason, reversal_reason)
+        self.assertEqual(previous.reversed_at, original_reversed_at)
+        self.assertEqual(previous.payment_schedule, [
+            {'label': 'Old Enrollment', 'amount': 10000, 'due_date': '2026-11-20'},
+        ])
+        self.assertEqual(Payment.objects.filter(enrollment=previous).count(), 0)
+        history = EnrollmentReenrollmentHistory.objects.get(
+            previous_enrollment=previous,
+            resulting_enrollment=current,
+            action=EnrollmentReenrollmentHistory.Action.CREATE_NEW,
+        )
+        self.assertEqual(history.previous_enrollment_snapshot['payment_schedule'], [
+            {'label': 'Old Enrollment', 'amount': 10000, 'due_date': '2026-11-20'},
+        ])
+
+    def test_active_enrollment_blocks_second_conversion_and_database_enforces_one_live_record(self):
+        walkin = self._re_enrollment_walkin('3003')
+        payload = self._re_enrollment_payload(walkin)
+        self.client.force_authenticate(self.staff)
+        first = self.client.post(f'/api/walkins/{walkin.id}/convert-to-enrollment/', payload, format='json')
+        self.assertEqual(first.status_code, 201, first.data)
+        active = Enrollment.objects.get(pk=first.data['id'])
+
+        second = self.client.post(f'/api/walkins/{walkin.id}/convert-to-enrollment/', payload, format='json')
+        self.assertEqual(second.status_code, 409, second.data)
+        self.assertEqual(second.data['code'], 'active_enrollment_exists')
+        self.assertEqual(Enrollment.objects.filter(
+            walkin=walkin,
+        ).exclude(status=Enrollment.Status.REVERSED_TO_WALKIN).count(), 1)
+
+        from django.db import IntegrityError, transaction
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Enrollment.objects.create(
+                    walkin=walkin,
+                    branch=self.branch,
+                    course=self.course,
+                    name='Concurrent duplicate attempt',
+                    phone='9010003999',
+                    actual_fees=10000,
+                    discount_amount=0,
+                    status=Enrollment.Status.PENDING_RULES,
+                )
+        active.refresh_from_db()
+        self.assertEqual(active.status, Enrollment.Status.PENDING_RULES)
+
+    def test_multiple_reversed_enrollments_require_selection_and_use_the_selected_record(self):
+        walkin = self._re_enrollment_walkin('3004')
+        first = Enrollment.objects.create(
+            walkin=walkin,
+            branch=self.branch,
+            course=self.course,
+            name=walkin.name,
+            phone=walkin.phone,
+            actual_fees=10000,
+            discount_amount=0,
+            enrollment_date='2026-10-01',
+            status=Enrollment.Status.REVERSED_TO_WALKIN,
+            reversed_at=timezone.now() - timedelta(days=2),
+            reversed_by=self.staff,
+            reversal_reason='First reversed enrollment.',
+        )
+        second = Enrollment.objects.create(
+            walkin=walkin,
+            branch=self.branch,
+            course=self.course,
+            name=walkin.name,
+            phone=walkin.phone,
+            actual_fees=10000,
+            discount_amount=0,
+            enrollment_date='2026-10-15',
+            status=Enrollment.Status.REVERSED_TO_WALKIN,
+            reversed_at=timezone.now() - timedelta(days=1),
+            reversed_by=self.staff,
+            reversal_reason='Second reversed enrollment.',
+        )
+        payload = self._re_enrollment_payload(walkin)
+        self.client.force_authenticate(self.staff)
+
+        choices = self.client.post(f'/api/walkins/{walkin.id}/convert-to-enrollment/', payload, format='json')
+        self.assertEqual(choices.status_code, 409, choices.data)
+        self.assertEqual(choices.data['code'], 're_enrollment_choice_required')
+        self.assertCountEqual(
+            [row['id'] for row in choices.data['reversed_enrollments']],
+            [first.id, second.id],
+        )
+        missing_selection = self.client.post(
+            f'/api/walkins/{walkin.id}/convert-to-enrollment/',
+            {**payload, 're_enrollment_action': EnrollmentReenrollmentHistory.Action.CREATE_NEW},
+            format='json',
+        )
+        self.assertEqual(missing_selection.status_code, 400, missing_selection.data)
+        self.assertEqual(missing_selection.data['code'], 'reversed_enrollment_selection_required')
+
+        created = self.client.post(
+            f'/api/walkins/{walkin.id}/convert-to-enrollment/',
+            {
+                **payload,
+                're_enrollment_action': EnrollmentReenrollmentHistory.Action.CREATE_NEW,
+                'reversed_enrollment_id': second.id,
+            },
+            format='json',
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        current = Enrollment.objects.get(pk=created.data['id'])
+        self.assertEqual(current.re_enrollment_of_id, second.id)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.status, Enrollment.Status.REVERSED_TO_WALKIN)
+        self.assertEqual(second.status, Enrollment.Status.REVERSED_TO_WALKIN)
+
+    def test_update_existing_is_rejected_when_financial_records_exist_but_new_record_preserves_them(self):
+        walkin, previous, _ = self._create_reversed_enrollment('3005')
+        payment = Payment.objects.create(
+            enrollment=previous,
+            payment_branch=self.branch,
+            total_fees=10000,
+        )
+        installment = PaymentInstallment.objects.create(
+            payment=payment,
+            enrollment=previous,
+            collection_branch=self.branch,
+            amount=1000,
+            payment_date='2026-11-21',
+            collected_by=self.staff,
+        )
+        payload = self._re_enrollment_payload(walkin)
+
+        blocked = self.client.post(
+            f'/api/walkins/{walkin.id}/convert-to-enrollment/',
+            {
+                **payload,
+                're_enrollment_action': EnrollmentReenrollmentHistory.Action.UPDATE_EXISTING,
+                'reversed_enrollment_id': previous.id,
+            },
+            format='json',
+        )
+        self.assertEqual(blocked.status_code, 409, blocked.data)
+        self.assertEqual(blocked.data['code'], 're_enrollment_update_unavailable')
+        previous.refresh_from_db()
+        payment.refresh_from_db()
+        self.assertEqual(previous.status, Enrollment.Status.REVERSED_TO_WALKIN)
+        self.assertEqual(payment.paid_amount, Decimal('1000.00'))
+        self.assertTrue(PaymentInstallment.objects.filter(pk=installment.id, enrollment=previous).exists())
+
+        created = self.client.post(
+            f'/api/walkins/{walkin.id}/convert-to-enrollment/',
+            {
+                **payload,
+                're_enrollment_action': EnrollmentReenrollmentHistory.Action.CREATE_NEW,
+                'reversed_enrollment_id': previous.id,
+            },
+            format='json',
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(Payment.objects.filter(enrollment=previous).count(), 1)
+        self.assertEqual(PaymentInstallment.objects.filter(enrollment=previous).count(), 1)
+
+    def test_direct_enrollment_post_cannot_bypass_the_reenrollment_choice(self):
+        walkin, previous, _ = self._create_reversed_enrollment('3008')
+
+        response = self.client.post('/api/enrollments/', {
+            **self._re_enrollment_payload(walkin),
+            'walkin': walkin.id,
+            'actual_fees': '1',
+        }, format='json')
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('walkin', response.data)
+        self.assertEqual(Enrollment.objects.filter(walkin=walkin).count(), 1)
+        previous.refresh_from_db()
+        self.assertEqual(previous.status, Enrollment.Status.REVERSED_TO_WALKIN)
+
+    def test_staff_cannot_reenroll_a_walkin_into_another_branch(self):
+        walkin, previous, _ = self._create_reversed_enrollment('3006')
+        response = self.client.post(
+            f'/api/walkins/{walkin.id}/convert-to-enrollment/',
+            {
+                **self._re_enrollment_payload(walkin, branch=self.other_branch.id),
+                're_enrollment_action': EnrollmentReenrollmentHistory.Action.CREATE_NEW,
+                'reversed_enrollment_id': previous.id,
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertEqual(Enrollment.objects.filter(walkin=walkin).count(), 1)
+
+    def test_reversed_walkin_enrollment_is_not_reported_as_a_live_lead_enrollment(self):
+        lead = Lead.objects.create(
+            branch=self.branch,
+            course=self.course,
+            assigned_to=self.staff,
+            created_by=self.staff,
+            name='Lead With Reversed Enrollment',
+            phone='9010003007',
+            status=Lead.Status.CONVERTED_TO_WALKIN,
+        )
+        walkin = self._re_enrollment_walkin('3007')
+        walkin.lead = lead
+        walkin.save(update_fields=['lead', 'updated_at'])
+        Enrollment.objects.create(
+            walkin=walkin,
+            branch=self.branch,
+            course=self.course,
+            name=walkin.name,
+            phone=walkin.phone,
+            actual_fees=10000,
+            discount_amount=0,
+            status=Enrollment.Status.REVERSED_TO_WALKIN,
+            reversed_at=timezone.now(),
+            reversed_by=self.staff,
+            reversal_reason='Candidate postponed joining.',
+        )
+
+        self.client.force_authenticate(self.staff)
+        response = self.client.get('/api/leads/', {'search': lead.phone})
+
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = response.data.get('results', response.data)
+        row = next(item for item in rows if item['id'] == lead.id)
+        self.assertEqual(row['status'], Lead.Status.CONVERTED_TO_WALKIN)
+
+    def test_lead_enrolled_filter_keeps_a_live_record_when_reversal_history_also_exists(self):
+        lead = Lead.objects.create(
+            branch=self.branch,
+            course=self.course,
+            assigned_to=self.staff,
+            created_by=self.staff,
+            name='Lead With Mixed Enrollment History',
+            phone='9010003009',
+        )
+        walkin = self._re_enrollment_walkin('3009')
+        walkin.lead = lead
+        walkin.save(update_fields=['lead', 'updated_at'])
+        Enrollment.objects.create(
+            walkin=walkin,
+            branch=self.branch,
+            course=self.course,
+            name=walkin.name,
+            phone=walkin.phone,
+            actual_fees=10000,
+            discount_amount=0,
+            status=Enrollment.Status.REVERSED_TO_WALKIN,
+            reversed_at=timezone.now(),
+            reversed_by=self.staff,
+            reversal_reason='First attempt was reversed.',
+        )
+        Enrollment.objects.create(
+            lead=lead,
+            branch=self.branch,
+            course=self.final_course,
+            name=lead.name,
+            phone=lead.phone,
+            actual_fees=15000,
+            discount_amount=0,
+            status=Enrollment.Status.PENDING_RULES,
+        )
+
+        self.client.force_authenticate(self.staff)
+        response = self.client.get('/api/leads/', {
+            'status': Lead.Status.ENROLLED,
+            'search': lead.phone,
+        })
+
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = response.data.get('results', response.data)
+        self.assertEqual([row['id'] for row in rows], [lead.id])
 
     def test_stale_converted_walkin_without_enrollment_is_not_treated_as_converted(self):
         walkin = WalkIn.objects.create(

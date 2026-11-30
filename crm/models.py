@@ -1177,8 +1177,12 @@ class Enrollment(TimeStampedModel):
     FINAL_STATUSES = {'enrolled', 'active', 'completed', 'inactive', 'dropped', 'on_hold', 'transferred'}
 
     student_number  = models.CharField(max_length=20, unique=True, editable=False, null=True, blank=True)
-    walkin          = models.OneToOneField(WalkIn, null=True, blank=True, on_delete=models.SET_NULL,
-                                           related_name='enrollment')
+    # A candidate may return after an earlier enrollment was reversed.  Keep
+    # every enrollment attached to the original walk-in so that the candidate
+    # journey remains auditable; active-enrollment protection is enforced by
+    # the conditional constraint below and the conversion workflow.
+    walkin          = models.ForeignKey(WalkIn, null=True, blank=True, on_delete=models.SET_NULL,
+                                        related_name='enrollments')
     lead            = models.ForeignKey(Lead,   null=True, blank=True, on_delete=models.SET_NULL,
                                         related_name='enrollments')
     branch          = models.ForeignKey(Branch, null=True, blank=True, on_delete=models.SET_NULL,
@@ -1258,6 +1262,11 @@ class Enrollment(TimeStampedModel):
     reversed_by       = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL,
                                          related_name='reversed_enrollments')
     reversal_reason   = models.TextField(blank=True)
+    re_enrollment_of  = models.ForeignKey('self', null=True, blank=True, on_delete=models.SET_NULL,
+                                          related_name='replacement_enrollments')
+    re_enrolled_at    = models.DateTimeField(null=True, blank=True, db_index=True)
+    re_enrolled_by    = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL,
+                                          related_name='re_enrollments_processed')
 
     class Meta:
         db_table = 'enrollments'
@@ -1268,6 +1277,21 @@ class Enrollment(TimeStampedModel):
             models.Index(fields=['branch', 'status', 'enrollment_date'], name='enroll_branch_status_date_idx'),
             models.Index(fields=['counselor', 'enrollment_date'], name='enroll_counselor_date_idx'),
             models.Index(fields=['source', 'enrollment_date'], name='enroll_source_date_idx'),
+            models.Index(fields=['walkin', 'status'], name='enroll_walkin_status_idx'),
+        ]
+        constraints = [
+            # PostgreSQL and SQLite enforce this at the database level.  The
+            # parent walk-in row lock in the workflow is the portability
+            # fallback for database engines without partial-index support.
+            models.UniqueConstraint(
+                fields=['walkin'],
+                condition=(
+                    models.Q(walkin__isnull=False)
+                    & models.Q(is_deleted=False)
+                    & ~models.Q(status='reversed_to_walkin')
+                ),
+                name='uniq_live_enrollment_walkin',
+            ),
         ]
 
     def save(self, *args, **kwargs):
@@ -1307,6 +1331,61 @@ class Enrollment(TimeStampedModel):
 
     def __str__(self):
         return f'{self.student_number or "Pending"} - {self.name}'
+
+
+class EnrollmentReenrollmentHistory(models.Model):
+    """Immutable audit event for a re-enrollment decision.
+
+    ``previous_enrollment`` and ``resulting_enrollment`` are intentionally
+    both retained for the Update Existing path, where they point at the same
+    record.  That makes repeated reuse auditable without replacing an earlier
+    event or a prior reversal snapshot.
+    """
+
+    class Action(models.TextChoices):
+        UPDATE_EXISTING = 'update_existing', 'Update Existing Enrollment'
+        CREATE_NEW = 'create_new', 'Create New Enrollment'
+
+    previous_enrollment = models.ForeignKey(
+        Enrollment,
+        on_delete=models.CASCADE,
+        related_name='re_enrollment_origin_events',
+    )
+    resulting_enrollment = models.ForeignKey(
+        Enrollment,
+        on_delete=models.CASCADE,
+        related_name='re_enrollment_events',
+    )
+    action = models.CharField(max_length=30, choices=Action.choices)
+    re_enrolled_at = models.DateTimeField(default=timezone.now, db_index=True)
+    re_enrolled_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='re_enrollment_history_entries',
+    )
+    previous_reversed_at = models.DateTimeField(null=True, blank=True)
+    previous_reversed_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='re_enrollment_reversal_snapshots',
+    )
+    previous_reversal_reason = models.TextField(blank=True)
+    previous_enrollment_snapshot = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        db_table = 'enrollment_reenrollment_history'
+        ordering = ['-re_enrolled_at', '-id']
+        indexes = [
+            models.Index(fields=['previous_enrollment', 're_enrolled_at'], name='reenroll_prev_time_idx'),
+            models.Index(fields=['resulting_enrollment', 're_enrolled_at'], name='reenroll_result_time_idx'),
+        ]
+
+    def __str__(self):
+        return f'{self.previous_enrollment_id} -> {self.resulting_enrollment_id} ({self.action})'
 
 
 class CourseChangeHistory(TimeStampedModel):

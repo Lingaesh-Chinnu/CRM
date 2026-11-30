@@ -23,7 +23,7 @@ class Command(BaseCommand):
                 Enrollment.objects.filter(
                     Q(lead_id=OuterRef('pk')) | Q(walkin__lead_id=OuterRef('pk')),
                     is_deleted=False,
-                )
+                ).exclude(status=Enrollment.Status.REVERSED_TO_WALKIN)
             ),
         )
         enrolled_ids = list(

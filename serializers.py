@@ -479,20 +479,28 @@ def lead_has_enrollment(obj):
     if annotated is not None:
         return bool(annotated)
     try:
-        if obj.enrollments.exists():
+        if obj.enrollments.filter(is_deleted=False).exclude(
+            status=Enrollment.Status.REVERSED_TO_WALKIN
+        ).exists():
             return True
     except Exception:
         pass
     try:
         walkin = getattr(obj, 'walkin', None)
-        if walkin and getattr(walkin, 'enrollment', None):
+        if walkin and walkin.enrollments.filter(is_deleted=False).exclude(
+            status=Enrollment.Status.REVERSED_TO_WALKIN
+        ).exists():
             return True
     except Exception:
         pass
     if safe_deferred_value(obj, 'converted_to_type', '') == 'enrollment':
         record_id = safe_deferred_value(obj, 'converted_record_id', None)
         if record_id:
-            return Enrollment.objects.filter(pk=record_id, lead=obj).exists()
+            return Enrollment.objects.filter(
+                pk=record_id,
+                lead=obj,
+                is_deleted=False,
+            ).exclude(status=Enrollment.Status.REVERSED_TO_WALKIN).exists()
     return False
 
 
@@ -983,26 +991,34 @@ def active_walkin_enrollment(obj):
     original candidate journey remain connected.  That historical link must
     not, however, make the restored walk-in look converted again.
     """
-    try:
-        enrollment = getattr(obj, 'enrollment', None)
-    except Enrollment.DoesNotExist:
-        enrollment = None
+    # Do not infer lifecycle state from conversion metadata or a reverse
+    # relation.  A walk-in can now retain several historical, reversed
+    # enrollments, while exactly one non-reversed enrollment may be active.
+    cached_enrollments = getattr(obj, '_prefetched_objects_cache', {}).get('enrollments')
+    if cached_enrollments is None:
+        enrollments = Enrollment.objects.filter(
+            walkin_id=obj.id,
+            is_deleted=False,
+        ).exclude(status=Enrollment.Status.REVERSED_TO_WALKIN)
+    else:
+        enrollments = [
+            enrollment
+            for enrollment in cached_enrollments
+            if not enrollment.is_deleted and enrollment.status != Enrollment.Status.REVERSED_TO_WALKIN
+        ]
 
-    if enrollment and (
-        enrollment.status != Enrollment.Status.REVERSED_TO_WALKIN
-        and not enrollment.is_deleted
-    ):
-        return enrollment
+    record_id = safe_deferred_value(obj, 'converted_record_id', None)
+    if record_id:
+        if isinstance(enrollments, list):
+            matched = next((enrollment for enrollment in enrollments if enrollment.id == record_id), None)
+        else:
+            matched = enrollments.filter(pk=record_id).first()
+        if matched:
+            return matched
 
-    if safe_deferred_value(obj, 'converted_to_type', '') == 'enrollment':
-        record_id = safe_deferred_value(obj, 'converted_record_id', None)
-        if record_id:
-            return Enrollment.objects.filter(
-                pk=record_id,
-                walkin_id=obj.id,
-                is_deleted=False,
-            ).exclude(status=Enrollment.Status.REVERSED_TO_WALKIN).first()
-    return None
+    if isinstance(enrollments, list):
+        return sorted(enrollments, key=lambda enrollment: enrollment.id, reverse=True)[0] if enrollments else None
+    return enrollments.order_by('-updated_at', '-id').first()
 
 
 def effective_walkin_status(obj):
@@ -1564,7 +1580,7 @@ class DiscountSerializer(serializers.ModelSerializer):
 # ============================================================
 # backend/apps/enrollments/serializers.py
 # ============================================================
-from crm.models import CounselorChangeRequest, CourseChangeHistory, CourseChangeRequest, Enrollment, EnrollmentCounselorChangeHistory, EnrollmentRulesResetHistory, RulesSigningRequest, get_enrollment_installment_schedule
+from crm.models import CounselorChangeRequest, CourseChangeHistory, CourseChangeRequest, Enrollment, EnrollmentCounselorChangeHistory, EnrollmentReenrollmentHistory, EnrollmentRulesResetHistory, RulesSigningRequest, get_enrollment_installment_schedule
 
 
 class CourseChangeHistorySerializer(serializers.ModelSerializer):
@@ -1635,6 +1651,21 @@ class EnrollmentRulesResetHistorySerializer(serializers.ModelSerializer):
             'previous_rules_status', 'previous_signing_token',
             'previous_schedule_locked', 'previous_payment_schedule',
             'previous_signed', 'previous_signed_pdf_path',
+        ]
+
+
+class EnrollmentReenrollmentHistorySerializer(serializers.ModelSerializer):
+    re_enrolled_by_name = serializers.CharField(source='re_enrolled_by.full_name', read_only=True)
+    previous_reversed_by_name = serializers.CharField(source='previous_reversed_by.full_name', read_only=True)
+
+    class Meta:
+        model = EnrollmentReenrollmentHistory
+        fields = [
+            'id', 'previous_enrollment', 'resulting_enrollment', 'action',
+            're_enrolled_at', 're_enrolled_by', 're_enrolled_by_name',
+            'previous_reversed_at', 'previous_reversed_by',
+            'previous_reversed_by_name', 'previous_reversal_reason',
+            'previous_enrollment_snapshot',
         ]
 
 
@@ -1765,6 +1796,7 @@ class EnrollmentDetailSerializer(serializers.ModelSerializer):
     counselor_change_history = EnrollmentCounselorChangeHistorySerializer(many=True, read_only=True)
     counselor_change_requests = CounselorChangeRequestSerializer(many=True, read_only=True)
     rules_reset_history = EnrollmentRulesResetHistorySerializer(many=True, read_only=True)
+    re_enrollment_history = serializers.SerializerMethodField()
     counselor_id = serializers.SerializerMethodField()
     counselor_name = serializers.SerializerMethodField()
     counselor_user = serializers.SerializerMethodField()
@@ -1780,6 +1812,7 @@ class EnrollmentDetailSerializer(serializers.ModelSerializer):
         read_only_fields = [
             'student_number', 'final_fees', 'custom_payable_fee', 'net_payable_fee',
             'spot_conversion_discount_amount', 'buddy_offer_amount', 'enrolled_by', 'created_by',
+            're_enrollment_of', 're_enrolled_at', 're_enrolled_by',
         ]
 
     def get_fields(self):
@@ -1807,6 +1840,12 @@ class EnrollmentDetailSerializer(serializers.ModelSerializer):
             Decimal(str(obj.course_discount_amount or 0)) + Decimal(str(obj.discount_amount or 0)),
             Decimal('0'),
         )
+
+    def get_re_enrollment_history(self, obj):
+        events = EnrollmentReenrollmentHistory.objects.filter(
+            Q(previous_enrollment=obj) | Q(resulting_enrollment=obj)
+        ).select_related('re_enrolled_by', 'previous_reversed_by')
+        return EnrollmentReenrollmentHistorySerializer(events, many=True).data
 
     def _rules_signing_data(self, obj):
         if hasattr(obj, '_rules_signing_data_cache'):
